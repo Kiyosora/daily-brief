@@ -97,6 +97,38 @@ def strip_tags(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def fetch_via_rss2json(rss_url: str, source: str, limit: int) -> list[dict]:
+    """直连 RSS 不可达时的兜底通道：走 rss2json 代理读同一个 feed。
+
+    2026-11-30 12:00 班：dedicated.wallstreetcn.com 直连连续 30s 超时，
+    导致 invest 候选池整池为 0。rss2json 与浏览器端实时层同源，可稳定取回。
+    """
+    items: list[dict] = []
+    try:
+        api = ("https://api.rss2json.com/v1/api.json?count=%d&rss_url=" % max(limit, 12)
+               + urllib.parse.quote(rss_url, safe=""))
+        req = urllib.request.Request(api, headers={"User-Agent": UA})
+        js = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore"))
+    except Exception as exc:
+        print(f"[warn] rss2json fallback {source} failed: {exc}", file=sys.stderr)
+        return items
+    for it in (js.get("items") or []):
+        title = strip_tags(it.get("title") or "")
+        if not title:
+            continue
+        desc = strip_tags(it.get("description") or it.get("content") or "")
+        items.append({
+            "source": source,
+            "title": title,
+            "link": (it.get("link") or "").strip(),
+            "summary": desc[:220],
+            "published": normalize_time(it.get("pubDate") or ""),
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
 def parse_rss(text: str, source: str, limit: int) -> list[dict]:
     items = []
     try:
@@ -276,6 +308,14 @@ def main() -> None:
             got = parse_rss(fetch(src["url"], timeout=20), src["site"], depth)
         except Exception as exc:
             print(f"[warn] rss {src['site']} failed: {exc}", file=sys.stderr)
+            got = []
+            # 直连 feed 挂了（华尔街见闻在部分出口会整段超时）→ 走 rss2json 兜底，
+            # 否则该分类候选池直接为 0，整轮少一个板块。
+            got = fetch_via_rss2json(src["url"], src["site"], depth)
+            if got:
+                print(f"[ok] rss {src['site']} recovered via rss2json: {len(got)} items",
+                      file=sys.stderr)
+        if not got:
             continue
         for item in got:
             # id 用标题哈希，跨轮次稳定（RSS 更新不会让同一��目换 id）
