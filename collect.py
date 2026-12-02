@@ -288,8 +288,11 @@ def main() -> None:
     nlimit = CONFIG.get("news_limit", 8)
     # 每个来源抓取深度：与浏览器端实时层 rss2json count=12 对齐
     depth = 12
+    # invest 只有华尔街见闻一个源：12 点班会把当天上午的稿子吃掉大半，
+    # 18 点班必须能拿到下午的新稿 → 该源单独抓更深（2026-12-02 18:00 班新增）。
+    depth_by_key = {"invest": 60}
     # 分类候选池上限：静态快照层会按 hide 过滤展示，留出足够挑选空间
-    pool_cap = max(nlimit, 36)
+    pool_cap = max(nlimit, 60)
 
     hot: dict[str, list] = {}
     for src in CONFIG["hot_sources"]:
@@ -304,14 +307,22 @@ def main() -> None:
     groups: dict[str, list[list]] = {}
     by_site: dict[str, list] = {}
     for src in CONFIG["rss_sources"]:
-        try:
-            got = parse_rss(fetch(src["url"], timeout=20), src["site"], depth)
-        except Exception as exc:
-            print(f"[warn] rss {src['site']} failed: {exc}", file=sys.stderr)
-            got = []
-            # 直连 feed 挂了（华尔街见闻在部分出口会整段超时）→ 走 rss2json 兜底，
-            # 否则该分类候选池直接为 0，整轮少一个板块。
-            got = fetch_via_rss2json(src["url"], src["site"], depth)
+        d = depth_by_key.get(src["key"], depth)
+        got = []
+        # 直连优先 + 重试一次：华尔街见闻的 feed 时不时整段 30s 超时，
+        # 一次失败就掉进 rss2json 兜底会拿到 6 小时前的缓存（2026-12-02 18:00 班实测）。
+        for attempt in (1, 2):
+            try:
+                got = parse_rss(fetch(src["url"], timeout=30), src["site"], d)
+                break
+            except Exception as exc:
+                print(f"[warn] rss {src['site']} failed (try {attempt}): {exc}",
+                      file=sys.stderr)
+                if attempt == 1:
+                    time.sleep(2)
+        if not got:
+            # 直连 feed 挂了 → 走 rss2json 兜底，否则该分类候选池直接为 0。
+            got = fetch_via_rss2json(src["url"], src["site"], d)
             if got:
                 print(f"[ok] rss {src['site']} recovered via rss2json: {len(got)} items",
                       file=sys.stderr)
